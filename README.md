@@ -1,0 +1,108 @@
+# voice_relay — PCの音声をAIボイスで読み直す
+
+PCで再生中の音声 → 文字起こし（faster-whisper）→ AIボイス（edge-tts）で再生
+
+## インストール（Windowsを汚さない方法）
+
+Python本体もライブラリもモデルも、すべてこのフォルダ内に入ります。
+
+1. このフォルダ（`voice_relay.py`・`run.bat` を置いた場所）を作る
+2. [uvのリリースページ](https://github.com/astral-sh/uv/releases/latest) から `uv-x86_64-pc-windows-msvc.zip` をダウンロードし、中の `uv.exe` をこのフォルダに置く
+3. このフォルダでコマンドプロンプトを開いて実行：
+   ```
+   run.bat --list
+   run.bat --output "ヘッドホン"
+   ```
+   初回はPython・ライブラリ・モデルの自動ダウンロードがあり、数分かかります。
+
+**アンインストール**：フォルダごと削除するだけです（レジストリ・PATH・ユーザーフォルダには何も残りません）。
+
+フォルダの中身は次のようになります。
+```
+voice_relay\
+  uv.exe
+  run.bat
+  voice_relay.py
+  .local\        ← Python本体・ライブラリ・Whisperモデル（自動生成）
+```
+
+> WSL2やLinuxで動かす場合は `pip install soundcard numpy faster-whisper edge-tts miniaudio` でOKです。
+
+## やまびこ対策：拾う先と鳴らす先を分ける
+
+AIボイスを、元の音を拾っているのと同じデバイスで鳴らすと、それをまた拾ってしまいループします。分け方は次の2パターンです。
+
+### パターンA：仮想ケーブルを使う（おすすめ・元の音は聞こえない）
+
+1. [VB-CABLE](https://vb-audio.com/Cable/)（無料）をインストール
+2. Windowsの「設定 → システム → サウンド → 音量ミキサー」で、元の音を出すアプリ（ブラウザ等）の出力先を **CABLE Input** にする
+3. 実行：
+   ```
+   python voice_relay.py --capture "CABLE Output" --output "スピーカー"
+   ```
+   → 元の音は CABLE に流れ込むだけなので聞こえず、AIボイスだけがスピーカーから出ます。
+
+### パターンB：デバイスを2つ使う（元の音も聞こえる）
+
+元の音は既定のスピーカー、AIボイスはヘッドホン（またはその逆）にします。
+
+```
+python voice_relay.py --output "ヘッドホン"
+```
+
+デバイス名は `python voice_relay.py --list` で確認できます。名前の一部だけ書けばOKです。
+
+## WSL2で動かす場合
+
+WSL2（WSLg）では、Windowsの音が次のように見えます。
+
+- **RDPSink**：鳴らすとWindowsの既定スピーカーから音が出ます
+- **RDPSource**：Windowsの「既定の録音デバイス」から録音できます
+
+一方、**Windowsで再生中の音そのものは直接拾えません。** そこでVB-CABLEを経由させます。
+
+1. パターンAと同じように、元のアプリの出力先を **CABLE Input** にする
+2. Windowsの「サウンド設定 → 入力」で、既定の録音デバイスを **CABLE Output** にする
+   （他のアプリのマイクもCABLEになるので、使い終わったら元に戻してください）
+3. WSL側で準備して実行：
+   ```
+   sudo apt install -y libpulse0
+   pip install soundcard numpy faster-whisper edge-tts miniaudio
+   python voice_relay.py --capture RDPSource --output RDPSink
+   ```
+
+流れはこうなります。元のアプリ → CABLE → (RDPSource) → WSLで文字起こし・合成 → (RDPSink) → Windowsのスピーカー。拾う経路と鳴らす経路が別なので、やまびこにはなりません。
+
+**GPUを使う場合**：WSL2でもCUDAは使えますが、faster-whisperには追加ライブラリが必要です。
+```
+pip install nvidia-cublas-cu12 nvidia-cudnn-cu12
+export LD_LIBRARY_PATH=$(python -c 'import nvidia.cublas.lib, nvidia.cudnn.lib, os; print(os.path.dirname(nvidia.cublas.lib.__file__) + ":" + os.path.dirname(nvidia.cudnn.lib.__file__))')
+```
+
+## オプション
+
+| オプション | 説明 | 既定 |
+|---|---|---|
+| `--capture` | 拾うデバイス | 既定スピーカーの音 |
+| `--output` | AIボイスを鳴らすデバイス | 既定スピーカー |
+| `--model` | Whisperモデル（tiny/base/small/medium/large-v3）。大きいほど正確で遅い | small |
+| `--voice` | 声。`ja-JP-NanamiNeural`（女性）/ `ja-JP-KeitaNeural`（男性） | Nanami |
+| `--lang` | 言語 | ja |
+
+## 調整ポイント（voice_relay.py 冒頭の定数）
+
+- `SILENCE_END`：無音が何秒続いたら区切るか。短くするとレスポンスが速くなり、文が細切れになります
+- `MAX_SEGMENT`：しゃべり続けていても区切る長さ（BGMが鳴りっぱなしの動画で効きます）
+- `SILENCE_LEVEL`：無音とみなす音量。BGMで区切れないときは上げてください
+
+## 遅延の目安
+
+区切り待ち（約0.6秒）+ 文字起こし + 音声合成で、**だいたい1〜3秒遅れ**になります。NVIDIA GPUがあれば自動的に使われ、`--model medium` 以上でも実用的な速さで動きます。
+
+## トラブル
+
+- **`CoInitialize` 関連のエラー** → 管理者権限なしの通常のターミナルで実行してみてください
+- **`fromstring` 関連のエラー**（soundcardとnumpy 2の相性問題） → `pip install "numpy<2"`
+- **GPUについて** → NVIDIA GPUがあれば自動で使い、使えなければCPUに切り替えます（起動時に「⚡ GPUで動かします」と出ればGPUが使われています）。Windowsでは初回にGPU用ライブラリ（約1GB）もフォルダ内にダウンロードされます
+- **音楽部分で変な文が出る** → Whisperの癖です。`HALLUCINATIONS` に除外したい文を足してください
+- **読み上げにはネット接続が必要**（edge-tts）。完全オフラインにしたい場合は `synthesize()` を VOICEVOX 呼び出しに差し替えれば対応できます

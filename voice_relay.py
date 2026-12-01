@@ -1,0 +1,236 @@
+# /// script
+# requires-python = ">=3.10,<3.13"
+# dependencies = [
+#   "soundcard", "numpy", "faster-whisper", "edge-tts", "miniaudio",
+#   "nvidia-cublas-cu12; sys_platform == 'win32'",
+#   "nvidia-cudnn-cu12; sys_platform == 'win32'",
+# ]
+# ///
+"""
+PCで再生中の音声 → リアルタイム文字起こし → AIボイスで読み上げ
+
+  拾う:   soundcard (WASAPIループバック)
+  文字化: faster-whisper (ローカル)
+  読上げ: edge-tts (Microsoftのニューラル音声)
+
+使い方:
+  python voice_relay.py --list                          # デバイス一覧
+  python voice_relay.py --capture "CABLE" --output "スピーカー"
+"""
+import argparse
+import asyncio
+import ctypes
+import os
+import queue
+import sys
+import threading
+import warnings
+
+
+def add_cuda_dlls():
+    # pipで入れたNVIDIAのGPU用ライブラリ(cuBLAS/cuDNN)を見つけられるようにする
+    if sys.platform != "win32":
+        return
+    try:
+        import nvidia
+    except ImportError:
+        return
+    for base in nvidia.__path__:
+        for name in ("cublas", "cudnn"):
+            d = os.path.join(base, name, "bin")
+            if os.path.isdir(d):
+                os.add_dll_directory(d)
+                os.environ["PATH"] = d + os.pathsep + os.environ["PATH"]
+
+
+add_cuda_dlls()
+# 録音の小さな途切れの警告は無害なので表示しない
+warnings.filterwarnings("ignore", message="data discontinuity")
+
+import edge_tts
+import miniaudio
+import numpy as np
+import soundcard as sc
+from faster_whisper import WhisperModel
+
+SR = 16000            # 文字起こし用サンプリングレート
+BLOCK = 0.1           # 何秒ずつ録音するか
+SILENCE_LEVEL = 0.01  # これより小さい音量は「無音」とみなす
+SILENCE_END = 0.6     # 無音がこの秒数続いたら1区切り
+MAX_SEGMENT = 8.0     # 話し続けていてもこの秒数で区切る
+MIN_SEGMENT = 0.5     # これより短い区切りは捨てる
+TTS_SR = 24000
+
+# Whisperが無音や音楽でよく出す決まり文句
+HALLUCINATIONS = {"ご視聴ありがとうございました", "ご視聴ありがとうございました。"}
+
+
+def com_init():
+    # Windowsでは別スレッドから音声デバイスを使う前に必要
+    if sys.platform == "win32":
+        ctypes.windll.ole32.CoInitializeEx(None, 0)
+
+
+def list_devices():
+    print("■ 拾う側 (--capture) の候補")
+    for m in sc.all_microphones(include_loopback=True):
+        kind = "スピーカーの音" if m.isloopback else "マイク"
+        print(f"  [{kind}] {m.name}")
+    print("\n■ 鳴らす側 (--output) の候補")
+    for s in sc.all_speakers():
+        print(f"  {s.name}")
+    print(f"\n既定のスピーカー: {sc.default_speaker().name}")
+
+
+def get_capture(name):
+    if name is None:
+        # 既定スピーカーで鳴っている音を拾う
+        return sc.get_microphone(sc.default_speaker().id, include_loopback=True)
+    return sc.get_microphone(name, include_loopback=True)
+
+
+def get_output(name):
+    return sc.default_speaker() if name is None else sc.get_speaker(name)
+
+
+# ---------- 1. 録音して、しゃべりの区切りごとに切り出す ----------
+def capture_loop(mic, seg_q):
+    buf = []
+    speaking = False
+    silent = 0.0
+    with mic.recorder(samplerate=SR) as rec:
+        while True:
+            data = rec.record(numframes=int(SR * BLOCK)).mean(axis=1)
+            loud = np.sqrt(np.mean(data ** 2)) > SILENCE_LEVEL
+
+            if loud:
+                speaking = True
+                silent = 0.0
+            elif speaking:
+                silent += BLOCK
+
+            if speaking:
+                buf.append(data)
+
+            length = len(buf) * BLOCK
+            if speaking and (silent >= SILENCE_END or length >= MAX_SEGMENT):
+                if length >= MIN_SEGMENT:
+                    seg_q.put(np.concatenate(buf).astype(np.float32))
+                buf = []
+                speaking = False
+                silent = 0.0
+
+
+# ---------- 2. 文字起こし ----------
+def load_model(name):
+    # まずGPUで試し、だめならCPUで動かす
+    try:
+        model = WhisperModel(name, device="cuda", compute_type="float16")
+        segments, _ = model.transcribe(np.zeros(SR, dtype=np.float32))
+        list(segments)  # 実際に1回動かして確認
+        print("⚡ GPUで動かします")
+        return model
+    except Exception as e:
+        print(f"GPUが使えないのでCPUで動かします ({e})")
+        return WhisperModel(name, device="cpu", compute_type="int8")
+
+
+def stt_loop(model, language, seg_q, text_q):
+    while True:
+        audio = seg_q.get()
+        segments, _ = model.transcribe(
+            audio,
+            language=language,
+            beam_size=1,
+            vad_filter=True,
+            condition_on_previous_text=False,
+        )
+        text = "".join(s.text for s in segments).strip()
+        if text and text not in HALLUCINATIONS:
+            print(f"📝 {text}", flush=True)
+            text_q.put(text)
+
+
+# ---------- 3. 読み上げ ----------
+def synthesize(text, voice, rate):
+    async def run():
+        mp3 = b""
+        async for chunk in edge_tts.Communicate(text, voice, rate=rate).stream():
+            if chunk["type"] == "audio":
+                mp3 += chunk["data"]
+        return mp3
+
+    mp3 = asyncio.run(run())
+    decoded = miniaudio.decode(
+        mp3,
+        output_format=miniaudio.SampleFormat.FLOAT32,
+        nchannels=1,
+        sample_rate=TTS_SR,
+    )
+    return np.array(decoded.samples, dtype=np.float32)
+
+
+def tts_loop(output_name, voice, text_q):
+    com_init()
+    speaker = get_output(output_name)
+    while True:
+        text = text_q.get()
+        # 読み上げが追いつかず溜まっていたら、まとめて少し早口で読む
+        backlog = []
+        while not text_q.empty():
+            backlog.append(text_q.get_nowait())
+        rate = "+25%" if backlog else "+0%"
+        text = " ".join([text] + backlog)
+
+        try:
+            audio = synthesize(text, voice, rate)
+            speaker.play(audio, samplerate=TTS_SR)
+        except Exception as e:
+            print(f"⚠ 読み上げ失敗: {e}", flush=True)
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--list", action="store_true", help="デバイス一覧を表示")
+    p.add_argument("--capture", help="拾うデバイス名(一部でOK)。省略=既定スピーカーの音")
+    p.add_argument("--output", help="AIボイスを鳴らすデバイス名(一部でOK)。省略=既定スピーカー")
+    p.add_argument("--model", default="small", help="Whisperモデル: tiny/base/small/medium/large-v3")
+    p.add_argument("--voice", default="ja-JP-NanamiNeural", help="例: ja-JP-KeitaNeural")
+    p.add_argument("--lang", default="ja")
+    args = p.parse_args()
+
+    if args.list:
+        list_devices()
+        return
+
+    if sys.platform.startswith("linux") and args.capture is None:
+        # WSL2ではWindows側で鳴っている音は直接拾えない。
+        # Windowsの既定の録音デバイスが「RDPSource」として見えるのでそれを使う。
+        print("WSL2では --capture RDPSource を指定してください (README参照)")
+        return
+
+    mic = get_capture(args.capture)
+    out = get_output(args.output)
+    print(f"🎧 拾う:   {mic.name}")
+    print(f"🔊 鳴らす: {out.name}")
+    if mic.isloopback and mic.name == out.name:
+        print("⚠ 拾う側と鳴らす側が同じです。AIボイスを拾ってやまびこになります。")
+        print("  --output で別のデバイスを指定してください (--list で一覧)。")
+        return
+
+    print(f"Whisperモデル({args.model})を読み込み中...")
+    model = load_model(args.model)
+
+    seg_q, text_q = queue.Queue(), queue.Queue()
+    threading.Thread(target=stt_loop, args=(model, args.lang, seg_q, text_q), daemon=True).start()
+    threading.Thread(target=tts_loop, args=(args.output, args.voice, text_q), daemon=True).start()
+
+    print("開始しました。Ctrl+C で終了\n")
+    try:
+        capture_loop(mic, seg_q)
+    except KeyboardInterrupt:
+        print("\n終了")
+
+
+if __name__ == "__main__":
+    main()
