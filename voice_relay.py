@@ -32,6 +32,7 @@ import re
 import subprocess
 import sys
 import threading
+import unicodedata
 import warnings
 
 
@@ -318,6 +319,7 @@ def capture_loop(mic, seg_q, pause):
 # ---------- 2. 文字起こし ----------
 PROMPT_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config", "prompt.txt")
 PROMPT_TOKENS = 223   # Whisperのプロンプト枠。max_length(448)の半分-1
+MUTE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config", "mute.txt")
 
 
 def abbrev(text, width=34):
@@ -359,6 +361,29 @@ def load_prompt(model, path=PROMPT_FILE):
     return text
 
 
+def normalize(text):
+    # 全角/半角・大文字/小文字・空白の違いを無視して比べるため
+    return re.sub(r"\s+", "", unicodedata.normalize("NFKC", text).casefold())
+
+
+def load_mute(path=MUTE_FILE):
+    # この語を含む文は読み上げない。1行1語、#で始まる行と空行は無視
+    try:
+        with open(path, encoding="utf-8") as f:
+            lines = [ln.strip() for ln in f]
+    except OSError:
+        return []
+    words = [ln for ln in lines if ln and not ln.startswith("#")]
+    if words:
+        print(f"🔇 読み上げない語: {abbrev('、'.join(words))} ({len(words)}語)")
+    return [(w, normalize(w)) for w in words]
+
+
+def find_muted(text, mute):
+    t = normalize(text)
+    return next((w for w, nw in mute if nw in t), None)
+
+
 def load_model(name):
     # まずGPUで試し、だめならCPUで動かす
     try:
@@ -388,7 +413,7 @@ def strip_fillers(text, pattern):
     return t.strip()
 
 
-def stt_loop(model, seg_q, text_q, filler_re, stt_opts, pause, translator=None):
+def stt_loop(model, seg_q, text_q, filler_re, stt_opts, pause, translator=None, mute=()):
     while True:
         audio = seg_q.get()
         turn = pause.turn
@@ -412,10 +437,19 @@ def stt_loop(model, seg_q, text_q, filler_re, stt_opts, pause, translator=None):
             if pause.stale(turn):
                 continue
             print(f"   🌐 {spoken or '（訳が空・読み上げスキップ）'}", flush=True)
+            muted = spoken and find_muted(spoken, mute)
+            if muted:
+                print(f"   🔇 （「{muted}」を含むので読み上げスキップ）", flush=True)
+                continue
             if spoken:
                 text_q.put(spoken)
             continue
 
+        muted = find_muted(text, mute)
+        if muted:
+            print(f"> {text}", flush=True)
+            print(f"   🔇 （「{muted}」を含むので読み上げスキップ）", flush=True)
+            continue
         # 画面は聞こえたまま出し、読み上げだけフィラーを落とす
         spoken = strip_fillers(text, filler_re) if filler_re else text
         level = speed_level(text_q.qsize()) if spoken else 0
@@ -859,7 +893,8 @@ def main():
 
     # つなぎ語は日本語の語なので、翻訳するときは使わない
     filler_re = None if args.keep_fillers or translator else build_filler_re(FILLERS)
-    threading.Thread(target=stt_loop, args=(model, seg_q, text_q, filler_re, stt_opts, pause, translator),
+    mute = load_mute()
+    threading.Thread(target=stt_loop, args=(model, seg_q, text_q, filler_re, stt_opts, pause, translator, mute),
                      daemon=True).start()
     threading.Thread(target=tts_loop, args=(args.output, args.engine, args.voice, text_q, volume, pause), daemon=True).start()
 
