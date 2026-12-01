@@ -64,6 +64,8 @@ SILENCE_END = 0.6     # 無音がこの秒数続いたら1区切り
 MAX_SEGMENT = 8.0     # 話し続けていてもこの秒数で区切る
 MIN_SEGMENT = 0.5     # これより短い区切りは捨てる
 TTS_SR = 24000
+PLAY_CHUNK = 0.05     # 読み上げを何秒ずつ流すか。音量の変更はこの単位で効く
+VOLUME_STEP = 5       # 矢印キー1回で変わる音量
 
 # Whisperが無音や音楽でよく出す決まり文句
 HALLUCINATIONS = {"ご視聴ありがとうございました", "ご視聴ありがとうございました。"}
@@ -223,6 +225,59 @@ def stt_loop(model, seg_q, text_q, filler_re, stt_opts):
             text_q.put(spoken)
 
 
+# ---------- 音量 (実行中に矢印キーで変えられる) ----------
+class Volume:
+    def __init__(self, value):
+        self.value = value  # 0〜100
+
+    def gain(self):
+        return self.value / 100
+
+    def change(self, delta):
+        self.value = max(0, min(100, self.value + delta))
+        print(f"🔊 音量 {self.value}", flush=True)
+
+
+def read_arrow_keys(on_up, on_down):
+    # ↑↓キーが押されたら on_up / on_down を呼ぶ。別スレッドで回す
+    if sys.platform == "win32":
+        import _thread
+        import msvcrt
+        import time
+        while True:
+            if not msvcrt.kbhit():
+                time.sleep(0.05)
+                continue
+            ch = msvcrt.getwch()
+            if ch == "\x03":  # Ctrl+C を読んでしまったときは本体に伝える
+                _thread.interrupt_main()
+            elif ch in ("\x00", "\xe0"):  # 矢印キーは2文字で届く
+                code = msvcrt.getwch()
+                if code == "H":
+                    on_up()
+                elif code == "P":
+                    on_down()
+    else:
+        import termios
+        import tty
+        if not sys.stdin.isatty():
+            return
+        fd = sys.stdin.fileno()
+        old = termios.tcgetattr(fd)
+        tty.setcbreak(fd)  # Enterなしで1文字ずつ読む。Ctrl+Cはそのまま効く
+        try:
+            while True:
+                if sys.stdin.read(1) != "\x1b" or sys.stdin.read(1) != "[":
+                    continue
+                code = sys.stdin.read(1)
+                if code == "A":
+                    on_up()
+                elif code == "B":
+                    on_down()
+        finally:
+            termios.tcsetattr(fd, termios.TCSADRAIN, old)
+
+
 # ---------- 3. 読み上げ ----------
 def synthesize(text, voice, rate):
     async def run():
@@ -242,7 +297,7 @@ def synthesize(text, voice, rate):
     return np.array(decoded.samples, dtype=np.float32)
 
 
-def tts_loop(output_name, voice, text_q, gain):
+def tts_loop(output_name, voice, text_q, volume):
     com_init()
     speaker = get_output(output_name)
     while True:
@@ -256,7 +311,11 @@ def tts_loop(output_name, voice, text_q, gain):
 
         try:
             audio = synthesize(text, voice, rate)
-            speaker.play(audio * gain, samplerate=TTS_SR)
+            # 少しずつ流して、そのつど今の音量を掛ける (再生中の変更もすぐ効く)
+            n = int(TTS_SR * PLAY_CHUNK)
+            with speaker.player(samplerate=TTS_SR) as player:
+                for i in range(0, len(audio), n):
+                    player.play(audio[i:i + n] * volume.gain())
         except Exception as e:
             print(f"⚠ 読み上げ失敗: {e}", flush=True)
 
@@ -318,12 +377,17 @@ def main():
         initial_prompt=prompt,
     )
 
+    volume = Volume(args.volume)
+    threading.Thread(target=read_arrow_keys,
+                     args=(lambda: volume.change(VOLUME_STEP), lambda: volume.change(-VOLUME_STEP)),
+                     daemon=True).start()
+
     seg_q, text_q = queue.Queue(), queue.Queue()
     filler_re = None if args.keep_fillers else build_filler_re(FILLERS)
     threading.Thread(target=stt_loop, args=(model, seg_q, text_q, filler_re, stt_opts), daemon=True).start()
-    threading.Thread(target=tts_loop, args=(args.output, args.voice, text_q, args.volume / 100), daemon=True).start()
+    threading.Thread(target=tts_loop, args=(args.output, args.voice, text_q, volume), daemon=True).start()
 
-    print("開始しました。Ctrl+C で終了\n")
+    print(f"開始しました。↑↓キーで音量調整 ({VOLUME_STEP}ずつ)、Ctrl+C で終了\n")
     try:
         capture_loop(mic, seg_q)
     except KeyboardInterrupt:

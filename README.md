@@ -93,6 +93,8 @@ export LD_LIBRARY_PATH=$(python -c 'import nvidia.cublas.lib, nvidia.cudnn.lib, 
 | `--no-prompt` | `config/prompt.txt` の語彙ヒントを使わない | 使う |
 | `--volume` | 読み上げの音量（0〜100）。100が元の音量で、それより大きくはできません | 100 |
 
+実行中は **↑↓キー** で音量を5ずつ変えられます（読み上げ中でもすぐ反映されます）。`--volume` は起動時の音量です。
+
 ## 誤認識を減らす
 
 固有名詞や専門語の誤認識には、2つの手があります。
