@@ -373,8 +373,11 @@ def stt_loop(model, seg_q, text_q, filler_re, stt_opts):
             continue
 
         # 画面は聞こえたまま出し、読み上げだけフィラーを落とす
-        print(f"📝 {text}", flush=True)
+        # 頭の印は読み上げの速さの見込み (> ふつう, -> 約1.25倍, --> 約1.5倍)。
+        # 速さは読み上げ待ちの数で決まるので、いま待っている数から予想する
         spoken = strip_fillers(text, filler_re) if filler_re else text
+        level = speed_level(text_q.qsize()) if spoken else 0
+        print(f"{'-' * level}> {text}", flush=True)
         if spoken != text:
             print(f"   ✂ {spoken or '（フィラーのみ・読み上げスキップ）'}", flush=True)
         if spoken:
