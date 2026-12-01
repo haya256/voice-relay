@@ -444,6 +444,14 @@ WINDOWS_VOICE_KEYS = [r"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Speech_OneCore\Voi
 SAPI_24KHZ_16BIT_MONO = 26  # SAPIの音声形式の番号 SAFT24kHz16BitMono (TTS_SR と合わせる)
 SAPI_IS_NOT_XML = 16        # 文字起こしに < や & が入っていてもタグとして解釈させない
 
+# 読み上げ待ちが溜まった数に応じた速さ (段階 0=ふつう, 1=約1.25倍, 2=約1.5倍)
+EDGE_RATES = ["+0%", "+25%", "+50%"]
+SAPI_RATES = [0, 2, 4]  # SAPI は -10〜10。1 上げるごとに約1.1倍
+
+
+def speed_level(backlog_count):
+    return min(backlog_count, len(EDGE_RATES) - 1)
+
 
 def sapi():
     # SAPI は Windows の COM 部品。comtypes は import 時にそのスレッドの COM を初期化するので、
@@ -493,8 +501,8 @@ class EdgeVoice:
     def __init__(self, voice):
         self.voice = voice
 
-    def synthesize(self, text, fast):
-        rate = "+25%" if fast else "+0%"
+    def synthesize(self, text, level):
+        rate = EDGE_RATES[level]
 
         async def run():
             mp3 = b""
@@ -519,14 +527,14 @@ class WindowsVoice:
         self.speaker = sapi().CreateObject("SAPI.SpVoice")
         self.speaker.Voice = find_windows_voice(name)[1]
 
-    def synthesize(self, text, fast):
+    def synthesize(self, text, level):
         # スピーカーではなくメモリに読み上げさせ、その音声を受け取る
         stream = sapi().CreateObject("SAPI.SpMemoryStream")
         fmt = sapi().CreateObject("SAPI.SpAudioFormat")
         fmt.Type = SAPI_24KHZ_16BIT_MONO
         stream.Format = fmt
         self.speaker.AudioOutputStream = stream
-        self.speaker.Rate = 2 if fast else 0  # -10〜10。2 で約1.25倍速
+        self.speaker.Rate = SAPI_RATES[level]
         self.speaker.Speak(text, SAPI_IS_NOT_XML)
         pcm = np.frombuffer(bytes(stream.GetData()), dtype=np.int16)
         return pcm.astype(np.float32) / 32768
@@ -538,14 +546,14 @@ def tts_loop(output_name, engine, voice_name, text_q, volume):
     voice = WindowsVoice(voice_name) if engine == "windows" else EdgeVoice(voice_name)
     while True:
         text = text_q.get()
-        # 読み上げが追いつかず溜まっていたら、まとめて少し早口で読む
+        # 読み上げが追いつかず溜まっていたら、まとめて早口で読む (溜まるほど速く)
         backlog = []
         while not text_q.empty():
             backlog.append(text_q.get_nowait())
         text = " ".join([text] + backlog)
 
         try:
-            audio = voice.synthesize(text, fast=bool(backlog))
+            audio = voice.synthesize(text, speed_level(len(backlog)))
             # 少しずつ流して、そのつど今の音量を掛ける (再生中の変更もすぐ効く)
             n = int(TTS_SR * PLAY_CHUNK)
             with speaker.player(samplerate=TTS_SR) as player:
