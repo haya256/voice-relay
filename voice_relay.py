@@ -134,6 +134,49 @@ def capture_loop(mic, seg_q):
 
 
 # ---------- 2. 文字起こし ----------
+PROMPT_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config", "prompt.txt")
+PROMPT_TOKENS = 223   # Whisperのプロンプト枠。max_length(448)の半分-1
+
+
+def abbrev(text, width=34):
+    return text if len(text) <= width else text[:width] + "…"
+
+
+def count_tokens(tokenizer, text):
+    return len(tokenizer.encode(" " + text, add_special_tokens=False).ids)
+
+
+def load_prompt(model, path=PROMPT_FILE):
+    # よく出てくる語を教えておくと、Whisperはその語に寄せて書き起こしてくれる
+    try:
+        with open(path, encoding="utf-8") as f:
+            lines = [ln.strip() for ln in f]
+    except OSError:
+        return None
+    text = " ".join(ln for ln in lines if ln and not ln.startswith("#"))
+    if not text:
+        return None
+
+    tokenizer = getattr(model, "hf_tokenizer", None)
+    if tokenizer is None:
+        # 数えられないときはそのまま渡す（枠を超えた分は先頭から捨てられる）
+        print(f"📖 語彙ヒント: {abbrev(text)}")
+        return text
+
+    trimmed = False
+    while text and count_tokens(tokenizer, text) > PROMPT_TOKENS:
+        # 枠外は先頭から捨てられるので、こちらで後ろを残して削る
+        text = text[20:]
+        trimmed = True
+    if not text:
+        return None
+    if trimmed:
+        print("⚠ 語彙ヒントが枠を超えたので末尾だけ使います（重要な語は後ろに書いてください）")
+    print(f"📖 語彙ヒント: {abbrev(text)} "
+          f"({count_tokens(tokenizer, text)}/{PROMPT_TOKENS}トークン)")
+    return text
+
+
 def load_model(name):
     # まずGPUで試し、だめならCPUで動かす
     try:
@@ -163,16 +206,10 @@ def strip_fillers(text, pattern):
     return t.strip()
 
 
-def stt_loop(model, language, seg_q, text_q, filler_re):
+def stt_loop(model, seg_q, text_q, filler_re, stt_opts):
     while True:
         audio = seg_q.get()
-        segments, _ = model.transcribe(
-            audio,
-            language=language,
-            beam_size=1,
-            vad_filter=True,
-            condition_on_previous_text=False,
-        )
+        segments, _ = model.transcribe(audio, **stt_opts)
         text = "".join(s.text for s in segments).strip()
         if not text or text in HALLUCINATIONS:
             continue
@@ -234,6 +271,8 @@ def main():
     p.add_argument("--lang", default="ja")
     p.add_argument("--keep-fillers", action="store_true",
                    help="「えー」「あのー」等のつなぎ語もそのまま読む")
+    p.add_argument("--beam-size", type=int, default=5,
+                   help="大きいほど正確で遅い。速度優先なら1")
     args = p.parse_args()
 
     if args.list:
@@ -258,9 +297,19 @@ def main():
     print(f"Whisperモデル({args.model})を読み込み中...")
     model = load_model(args.model)
 
+    prompt = load_prompt(model)
+
+    stt_opts = dict(
+        language=args.lang,
+        beam_size=args.beam_size,
+        vad_filter=True,
+        condition_on_previous_text=False,
+        initial_prompt=prompt,
+    )
+
     seg_q, text_q = queue.Queue(), queue.Queue()
     filler_re = None if args.keep_fillers else build_filler_re(FILLERS)
-    threading.Thread(target=stt_loop, args=(model, args.lang, seg_q, text_q, filler_re), daemon=True).start()
+    threading.Thread(target=stt_loop, args=(model, seg_q, text_q, filler_re, stt_opts), daemon=True).start()
     threading.Thread(target=tts_loop, args=(args.output, args.voice, text_q), daemon=True).start()
 
     print("開始しました。Ctrl+C で終了\n")
