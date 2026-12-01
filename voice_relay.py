@@ -22,6 +22,7 @@ import asyncio
 import ctypes
 import os
 import queue
+import re
 import sys
 import threading
 import warnings
@@ -44,14 +45,17 @@ def add_cuda_dlls():
 
 
 add_cuda_dlls()
-# 録音の小さな途切れの警告は無害なので表示しない
-warnings.filterwarnings("ignore", message="data discontinuity")
 
 import edge_tts
 import miniaudio
 import numpy as np
 import soundcard as sc
 from faster_whisper import WhisperModel
+
+# 録音の小さな途切れの警告は無害なので表示しない。
+# soundcardはimport時に自前の"always"をフィルタ列の先頭へ入れるので、その後で上書きする
+warnings.filterwarnings("ignore", category=sc.SoundcardRuntimeWarning,
+                        message="data discontinuity")
 
 SR = 16000            # 文字起こし用サンプリングレート
 BLOCK = 0.1           # 何秒ずつ録音するか
@@ -63,6 +67,14 @@ TTS_SR = 24000
 
 # Whisperが無音や音楽でよく出す決まり文句
 HALLUCINATIONS = {"ご視聴ありがとうございました", "ご視聴ありがとうございました。"}
+
+# 読み上げから落とすつなぎ語。句読点か文頭・文末で区切られているときだけ落とす
+FILLERS = [
+    "えーと", "えっと", "ええと", "えー", "えぇ",
+    "あのー", "あの", "あー", "ああ",
+    "そのー", "その", "まあ", "なんか", "ほら",
+    "uh", "um", "er",
+]
 
 
 def com_init():
@@ -135,7 +147,23 @@ def load_model(name):
         return WhisperModel(name, device="cpu", compute_type="int8")
 
 
-def stt_loop(model, language, seg_q, text_q):
+def build_filler_re(words):
+    # 長い語から試す（「えーと」の前に「えー」が当たると「と」が残る）
+    alts = "|".join(re.escape(w) for w in sorted(words, key=len, reverse=True))
+    bound = r"[、。，．,.!?！？\s]"
+    return re.compile(rf"(?:^|(?<={bound}))(?:{alts})(?={bound}|$)")
+
+
+def strip_fillers(text, pattern):
+    t = pattern.sub("", text)
+    t = re.sub(r"(?:[、，]\s*){2,}", "、", t)    # 消した跡の連続読点をまとめる
+    t = re.sub(r"(?:,\s*){2,}", ", ", t)
+    t = re.sub(r"^[、。，．,.\s]+", "", t)       # 前後に残った句読点を落とす
+    t = re.sub(r"[、，,\s]+$", "", t)
+    return t.strip()
+
+
+def stt_loop(model, language, seg_q, text_q, filler_re):
     while True:
         audio = seg_q.get()
         segments, _ = model.transcribe(
@@ -146,9 +174,16 @@ def stt_loop(model, language, seg_q, text_q):
             condition_on_previous_text=False,
         )
         text = "".join(s.text for s in segments).strip()
-        if text and text not in HALLUCINATIONS:
-            print(f"📝 {text}", flush=True)
-            text_q.put(text)
+        if not text or text in HALLUCINATIONS:
+            continue
+
+        # 画面は聞こえたまま出し、読み上げだけフィラーを落とす
+        print(f"📝 {text}", flush=True)
+        spoken = strip_fillers(text, filler_re) if filler_re else text
+        if spoken != text:
+            print(f"   ✂ {spoken or '（フィラーのみ・読み上げスキップ）'}", flush=True)
+        if spoken:
+            text_q.put(spoken)
 
 
 # ---------- 3. 読み上げ ----------
@@ -197,6 +232,8 @@ def main():
     p.add_argument("--model", default="small", help="Whisperモデル: tiny/base/small/medium/large-v3")
     p.add_argument("--voice", default="ja-JP-NanamiNeural", help="例: ja-JP-KeitaNeural")
     p.add_argument("--lang", default="ja")
+    p.add_argument("--keep-fillers", action="store_true",
+                   help="「えー」「あのー」等のつなぎ語もそのまま読む")
     args = p.parse_args()
 
     if args.list:
@@ -222,7 +259,8 @@ def main():
     model = load_model(args.model)
 
     seg_q, text_q = queue.Queue(), queue.Queue()
-    threading.Thread(target=stt_loop, args=(model, args.lang, seg_q, text_q), daemon=True).start()
+    filler_re = None if args.keep_fillers else build_filler_re(FILLERS)
+    threading.Thread(target=stt_loop, args=(model, args.lang, seg_q, text_q, filler_re), daemon=True).start()
     threading.Thread(target=tts_loop, args=(args.output, args.voice, text_q), daemon=True).start()
 
     print("開始しました。Ctrl+C で終了\n")
