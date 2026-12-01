@@ -5,17 +5,9 @@
 #   "nvidia-cublas-cu12; sys_platform == 'win32'",
 #   "nvidia-cudnn-cu12; sys_platform == 'win32'",
 #   "comtypes; sys_platform == 'win32'",
-#   "torch", "transformers==4.57.1", "accelerate", "numba",
 # ]
-#
-# [[tool.uv.index]]
-# name = "pytorch-cu126"
-# url = "https://download.pytorch.org/whl/cu126"
-# explicit = true
-#
-# [tool.uv.sources]
-# torch = [{ index = "pytorch-cu126", marker = "sys_platform == 'win32'" }]
 # ///
+# 翻訳用のライブラリ (TRANSLATE_DEPS) は重いので、ここには書かず、翻訳を使うときだけ入れる
 """
 PCで再生中の音声 → リアルタイム文字起こし → AIボイスで読み上げ
 
@@ -37,6 +29,7 @@ import ctypes
 import os
 import queue
 import re
+import subprocess
 import sys
 import threading
 import warnings
@@ -248,7 +241,17 @@ def device_arg(device_id, mic):
 
 def build_command(args, p):
     # 既定値と違うオプションだけを付けたコマンド
-    parts = [r".\run.bat"]
+    parts = [r".\run.bat"] + command_args(args, p)
+    if len(parts) == 1:
+        # オプションなしだと対話が始まってしまうので、既定値の音量を明示する
+        parts += ["--volume", str(args.volume)]
+    # 英数字と . _ - \ 以外を含むものは引用符で囲む (デバイスIDの { } は PowerShell で特別な意味になる)
+    return " ".join(x if re.fullmatch(r"[A-Za-z0-9._\\-]+", x) else f'"{x}"' for x in parts)
+
+
+def command_args(args, p):
+    # 既定値と違うオプションだけを並べたもの
+    parts = []
     if args.capture is not None:
         parts += ["--capture", device_arg(args.capture, mic=True)]
     if args.output is not None:
@@ -263,11 +266,7 @@ def build_command(args, p):
     for dest in ("keep_fillers", "no_prompt"):
         if getattr(args, dest):
             parts.append("--" + dest.replace("_", "-"))
-    if len(parts) == 1:
-        # オプションなしだと対話が始まってしまうので、既定値の音量を明示する
-        parts += ["--volume", str(args.volume)]
-    # 英数字と . _ - \ 以外を含むものは引用符で囲む (デバイスIDの { } は PowerShell で特別な意味になる)
-    return " ".join(x if re.fullmatch(r"[A-Za-z0-9._\\-]+", x) else f'"{x}"' for x in parts)
+    return parts
 
 
 def get_capture(name):
@@ -418,6 +417,57 @@ def stt_loop(model, seg_q, text_q, filler_re, stt_opts, translator=None):
 # ---------- 2.5 翻訳 (--lang が ja 以外のとき) ----------
 TRANSLATE_MODEL = "pfnet/plamo-3-translate-0.8b"
 TRANSLATE_MAX_TOKENS = 256
+# 翻訳用のライブラリ。transformers はモデルの config.json の版に合わせる (v5 は非対応)
+TRANSLATE_DEPS = ["torch", "transformers==4.57.1", "accelerate", "numba"]
+TORCH_CUDA_INDEX = "https://download.pytorch.org/whl/cu126"  # GPUのないPCでもCPUで動く
+LOCAL_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".local")
+TRANSLATE_OK_FILE = os.path.join(LOCAL_DIR, "translate-download-ok")  # ダウンロードに同意した印
+RELAUNCHED = "VOICE_RELAY_TRANSLATE"  # 翻訳用ライブラリ付きで起動し直したときの印
+
+
+def has_translate_deps():
+    try:
+        import torch  # noqa: F401
+        import transformers  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+
+def relaunch_with_translate_deps(args, p):
+    # 翻訳用のライブラリを足して、uv で自分を起動し直す。戻り値は終了コード
+    uv = os.environ.get("UV")
+    if not uv or os.environ.get(RELAUNCHED):
+        print("翻訳には次のライブラリが必要です:")
+        print("  pip install " + " ".join(TRANSLATE_DEPS))
+        return 1
+
+    if not os.path.exists(TRANSLATE_OK_FILE):
+        print("翻訳には、翻訳用のライブラリ (PyTorch など・約2.5GB) のダウンロードが必要です。")
+        print("一度ダウンロードすれば次からは聞きません (.local フォルダに入ります)。")
+        try:
+            ok = ask_yes_no("ダウンロードしますか？", True)
+        except (KeyboardInterrupt, EOFError):
+            ok = False
+        if not ok:
+            print("翻訳をやめて終了します (日本語だけなら --lang ja で動きます)")
+            return 0
+        os.makedirs(LOCAL_DIR, exist_ok=True)
+        with open(TRANSLATE_OK_FILE, "w", encoding="utf-8") as f:
+            f.write("翻訳用ライブラリのダウンロードに同意済み。消すとまた聞きます\n")
+
+    cmd = [uv, "run"]
+    if sys.platform == "win32":
+        cmd += ["--index", TORCH_CUDA_INDEX]  # Windows の PyPI の torch は CPU 版しかない
+    for dep in TRANSLATE_DEPS:
+        cmd += ["--with", dep]
+    cmd += ["--script", os.path.abspath(__file__)] + command_args(args, p)
+    child = subprocess.Popen(cmd, env={**os.environ, RELAUNCHED: "1"})
+    while True:
+        try:
+            return child.wait()
+        except KeyboardInterrupt:
+            pass  # Ctrl+C は起動し直した側にも届くので、そちらが終わるのを待つ
 
 
 class Translator:
@@ -708,6 +758,9 @@ def main():
         # Windowsの既定の録音デバイスが「RDPSource」として見えるのでそれを使う。
         print("WSL2では --capture RDPSource を指定してください (README参照)")
         return
+
+    if args.lang != "ja" and not has_translate_deps():
+        sys.exit(relaunch_with_translate_deps(args, p))
 
     mic = get_capture(args.capture)
     out = get_output(args.output)
