@@ -273,6 +273,8 @@ def main():
                    help="「えー」「あのー」等のつなぎ語もそのまま読む")
     p.add_argument("--beam-size", type=int, default=5,
                    help="大きいほど正確で遅い。速度優先なら1")
+    p.add_argument("--no-prompt", action="store_true",
+                   help="config/prompt.txt の語彙ヒントを使わない")
     args = p.parse_args()
 
     if args.list:
@@ -297,7 +299,11 @@ def main():
     print(f"Whisperモデル({args.model})を読み込み中...")
     model = load_model(args.model)
 
-    prompt = load_prompt(model)
+    if args.no_prompt:
+        prompt = None
+        print("📖 語彙ヒント: オフ (--no-prompt)")
+    else:
+        prompt = load_prompt(model)
 
     stt_opts = dict(
         language=args.lang,

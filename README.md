@@ -90,6 +90,7 @@ export LD_LIBRARY_PATH=$(python -c 'import nvidia.cublas.lib, nvidia.cudnn.lib, 
 | `--lang` | 言語 | ja |
 | `--keep-fillers` | 「えー」「あのー」等のつなぎ語もそのまま読む | 除去する |
 | `--beam-size` | 大きいほど正確で遅い。速度優先なら1 | 5 |
+| `--no-prompt` | `config/prompt.txt` の語彙ヒントを使わない | 使う |
 
 ## 誤認識を減らす
 
@@ -106,6 +107,7 @@ export LD_LIBRARY_PATH=$(python -c 'import nvidia.cublas.lib, nvidia.cudnn.lib, 
 
 1行1語でも読点区切りでも構いません。`#` で始まる行と空行は無視されます。ファイルが
 なければ何も渡さないので、使わないならそのままで大丈夫です。
+ファイルはそのままで一時的にオフにしたいときは `--no-prompt` を付けてください。
 
 起動時に使用量が出ます。
 
