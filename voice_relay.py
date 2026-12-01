@@ -242,7 +242,7 @@ def synthesize(text, voice, rate):
     return np.array(decoded.samples, dtype=np.float32)
 
 
-def tts_loop(output_name, voice, text_q):
+def tts_loop(output_name, voice, text_q, gain):
     com_init()
     speaker = get_output(output_name)
     while True:
@@ -256,7 +256,7 @@ def tts_loop(output_name, voice, text_q):
 
         try:
             audio = synthesize(text, voice, rate)
-            speaker.play(audio, samplerate=TTS_SR)
+            speaker.play(audio * gain, samplerate=TTS_SR)
         except Exception as e:
             print(f"⚠ 読み上げ失敗: {e}", flush=True)
 
@@ -275,7 +275,12 @@ def main():
                    help="大きいほど正確で遅い。速度優先なら1")
     p.add_argument("--no-prompt", action="store_true",
                    help="config/prompt.txt の語彙ヒントを使わない")
+    p.add_argument("--volume", type=int, default=100,
+                   help="読み上げの音量 0〜100。100=元の音量のまま")
     args = p.parse_args()
+
+    if not 0 <= args.volume <= 100:
+        p.error("--volume は 0〜100 で指定してください")
 
     if args.list:
         list_devices()
@@ -290,7 +295,7 @@ def main():
     mic = get_capture(args.capture)
     out = get_output(args.output)
     print(f"🎧 拾う:   {mic.name}")
-    print(f"🔊 鳴らす: {out.name}")
+    print(f"🔊 鳴らす: {out.name} (音量 {args.volume})")
     if mic.isloopback and mic.name == out.name:
         print("⚠ 拾う側と鳴らす側が同じです。AIボイスを拾ってやまびこになります。")
         print("  --output で別のデバイスを指定してください (--list で一覧)。")
@@ -316,7 +321,7 @@ def main():
     seg_q, text_q = queue.Queue(), queue.Queue()
     filler_re = None if args.keep_fillers else build_filler_re(FILLERS)
     threading.Thread(target=stt_loop, args=(model, seg_q, text_q, filler_re, stt_opts), daemon=True).start()
-    threading.Thread(target=tts_loop, args=(args.output, args.voice, text_q), daemon=True).start()
+    threading.Thread(target=tts_loop, args=(args.output, args.voice, text_q, args.volume / 100), daemon=True).start()
 
     print("開始しました。Ctrl+C で終了\n")
     try:

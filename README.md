@@ -91,6 +91,7 @@ export LD_LIBRARY_PATH=$(python -c 'import nvidia.cublas.lib, nvidia.cudnn.lib, 
 | `--keep-fillers` | 「えー」「あのー」等のつなぎ語もそのまま読む | 除去する |
 | `--beam-size` | 大きいほど正確で遅い。速度優先なら1 | 5 |
 | `--no-prompt` | `config/prompt.txt` の語彙ヒントを使わない | 使う |
+| `--volume` | 読み上げの音量（0〜100）。100が元の音量で、それより大きくはできません | 100 |
 
 ## 誤認識を減らす
 
