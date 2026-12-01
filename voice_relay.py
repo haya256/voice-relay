@@ -2,9 +2,7 @@
 # requires-python = ">=3.10,<3.13"
 # dependencies = [
 #   "soundcard", "numpy", "faster-whisper", "edge-tts", "miniaudio",
-#   "nvidia-cublas-cu12; sys_platform == 'win32'",
-#   "nvidia-cudnn-cu12; sys_platform == 'win32'",
-#   "comtypes; sys_platform == 'win32'",
+#   "nvidia-cublas-cu12", "nvidia-cudnn-cu12", "comtypes",
 # ]
 # ///
 # 翻訳用のライブラリ (TRANSLATE_DEPS) は重いので、ここには書かず、翻訳を使うときだけ入れる
@@ -35,11 +33,14 @@ import threading
 import unicodedata
 import warnings
 
+if sys.platform != "win32":
+    # WSL2/Linux では Windows の音声デバイスを名前で選べず (既定のスピーカーと既定の録音デバイスだけ)、
+    # 拾う先と鳴らす先を分けられないので、読み上げを拾い直すやまびこを避けられない
+    sys.exit("voice_relay は Windows 専用です。Windows の PowerShell かコマンドプロンプトで run.bat を実行してください")
+
 
 def add_cuda_dlls():
     # pipで入れたNVIDIAのGPU用ライブラリ(cuBLAS/cuDNN)を見つけられるようにする
-    if sys.platform != "win32":
-        return
     try:
         import nvidia
     except ImportError:
@@ -89,9 +90,8 @@ FILLERS = [
 
 
 def com_init():
-    # Windowsでは別スレッドから音声デバイスを使う前に必要
-    if sys.platform == "win32":
-        ctypes.windll.ole32.CoInitializeEx(None, 0)
+    # 別スレッドから音声デバイスを使う前に必要
+    ctypes.windll.ole32.CoInitializeEx(None, 0)
 
 
 def list_devices():
@@ -103,10 +103,9 @@ def list_devices():
     for s in sc.all_speakers():
         print(f"  {s.name}")
     print(f"\n既定のスピーカー: {sc.default_speaker().name}")
-    if sys.platform == "win32":
-        print("\n■ Windows標準音声 (--engine windows --voice) の候補")
-        for name, _, lang in windows_voices():
-            print(f"  {name}" + ("" if lang == JAPANESE else "  (日本語以外)"))
+    print("\n■ Windows標準音声 (--engine windows --voice) の候補")
+    for name, _, lang in windows_voices():
+        print(f"  {name}" + ("" if lang == JAPANESE else "  (日本語以外)"))
 
 
 # ---------- 対話式でオプションを聞く (run.bat をオプションなしで起動したとき) ----------
@@ -192,9 +191,8 @@ def ask_options(args):
     print("\n(ほかの言語は --lang で指定できます。例: --lang fr)", end="")
     args.lang = ask_choice("聞き取る言語 (--lang)", LANGS, lang_default)
 
-    if sys.platform == "win32":
-        engine_default = next((i for i, (e, _) in enumerate(ENGINES) if e == args.engine), 0)
-        args.engine = ask_choice("読み上げエンジン (--engine)", ENGINES, engine_default)
+    engine_default = next((i for i, (e, _) in enumerate(ENGINES) if e == args.engine), 0)
+    args.engine = ask_choice("読み上げエンジン (--engine)", ENGINES, engine_default)
     if args.engine == "windows":
         voices = [(name, name) for name, _, lang in windows_voices() if lang == JAPANESE]
         if not voices:
@@ -502,9 +500,7 @@ def relaunch_with_translate_deps(args, p):
         with open(TRANSLATE_OK_FILE, "w", encoding="utf-8") as f:
             f.write("翻訳用ライブラリのダウンロードに同意済み。消すとまた聞きます\n")
 
-    cmd = [uv, "run"]
-    if sys.platform == "win32":
-        cmd += ["--index", TORCH_CUDA_INDEX]  # Windows の PyPI の torch は CPU 版しかない
+    cmd = [uv, "run", "--index", TORCH_CUDA_INDEX]  # Windows の PyPI の torch は CPU 版しかない
     for dep in TRANSLATE_DEPS:
         cmd += ["--with", dep]
     cmd += ["--script", os.path.abspath(__file__)] + command_args(args, p)
@@ -603,53 +599,29 @@ class Pause:
 
 def read_keys(on_up, on_down, on_space):
     # ↑↓キーで on_up / on_down、スペースで on_space を呼ぶ。別スレッドで回す
-    if sys.platform == "win32":
-        import _thread
-        import msvcrt
-        import time
-        last_space = 0.0
-        while True:
-            if not msvcrt.kbhit():
-                time.sleep(0.05)
-                continue
-            ch = msvcrt.getwch()
-            if ch in (" ", "　"):  # 日本語入力がオンだと全角スペースで届く
-                # 日本語入力がオンだと1回押しただけで2つ届くことがあるので、続けて来た分は無視する
-                now = time.monotonic()
-                if now - last_space >= SPACE_REPEAT:
-                    on_space()
-                last_space = now
-            elif ch == "\x03":  # Ctrl+C を読んでしまったときは本体に伝える
-                _thread.interrupt_main()
-            elif ch in ("\x00", "\xe0"):  # 矢印キーは2文字で届く
-                code = msvcrt.getwch()
-                if code == "H":
-                    on_up()
-                elif code == "P":
-                    on_down()
-    else:
-        import termios
-        import tty
-        if not sys.stdin.isatty():
-            return
-        fd = sys.stdin.fileno()
-        old = termios.tcgetattr(fd)
-        tty.setcbreak(fd)  # Enterなしで1文字ずつ読む。Ctrl+Cはそのまま効く
-        try:
-            while True:
-                ch = sys.stdin.read(1)
-                if ch == " ":
-                    on_space()
-                    continue
-                if ch != "\x1b" or sys.stdin.read(1) != "[":
-                    continue
-                code = sys.stdin.read(1)
-                if code == "A":
-                    on_up()
-                elif code == "B":
-                    on_down()
-        finally:
-            termios.tcsetattr(fd, termios.TCSADRAIN, old)
+    import _thread
+    import msvcrt
+    import time
+    last_space = 0.0
+    while True:
+        if not msvcrt.kbhit():
+            time.sleep(0.05)
+            continue
+        ch = msvcrt.getwch()
+        if ch in (" ", "　"):  # 日本語入力がオンだと全角スペースで届く
+            # 日本語入力がオンだと1回押しただけで2つ届くことがあるので、続けて来た分は無視する
+            now = time.monotonic()
+            if now - last_space >= SPACE_REPEAT:
+                on_space()
+            last_space = now
+        elif ch == "\x03":  # Ctrl+C を読んでしまったときは本体に伝える
+            _thread.interrupt_main()
+        elif ch in ("\x00", "\xe0"):  # 矢印キーは2文字で届く
+            code = msvcrt.getwch()
+            if code == "H":
+                on_up()
+            elif code == "P":
+                on_down()
 
 
 # ---------- 3. 読み上げ ----------
@@ -822,8 +794,6 @@ def main():
             print("\n終了")
             return
 
-    if args.engine == "windows" and sys.platform != "win32":
-        p.error("--engine windows は Windows でだけ使えます")
     if args.voice is None:
         args.voice = default_voice(args.engine)
         if args.voice is None:
@@ -839,12 +809,6 @@ def main():
 
     if args.list:
         list_devices()
-        return
-
-    if sys.platform.startswith("linux") and args.capture is None:
-        # WSL2ではWindows側で鳴っている音は直接拾えない。
-        # Windowsの既定の録音デバイスが「RDPSource」として見えるのでそれを使う。
-        print("WSL2では --capture RDPSource を指定してください (README参照)")
         return
 
     if args.lang != "ja" and not has_translate_deps():

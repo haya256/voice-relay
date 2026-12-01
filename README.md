@@ -41,6 +41,29 @@ run.bat --lang ko --no-prompt  # 韓国語 → 日本語（語彙ヒントは日
 - NVIDIA GPU があれば翻訳も GPU で動きます（起動時に「⚡ 翻訳もGPUで動かします」と出ます）。CPU だと1文に数秒かかることがあります
 - 翻訳モデルのライセンスは PLaMo Community License です（個人・非商用は無料。商用は登録が必要）
 
+## 動作環境
+
+| 項目 | 必要なもの |
+| --- | --- |
+| OS | **Windows 10 / 11**（ネイティブで実行。PowerShell かコマンドプロンプトから `run.bat`）。WSL2・Linux は対応外です（下記） |
+| Python | 3.10〜3.12。`run.bat` を使えば uv がフォルダ内に自動で入れるので、別に用意する必要はありません |
+| GPU | なくても動きます（CPUで動作）。**NVIDIA GPU**（CUDA 12 対応のドライバー）があれば自動で使い、速くなります |
+| ネット接続 | 初回のダウンロード時と、既定の読み上げ（edge-tts）を使うときに必要。`--engine windows` なら起動後はオフラインで動きます |
+| 音声デバイス | 再生中の音を拾うための出力デバイス（WASAPI ループバック）と、読み上げを鳴らすデバイス。やまびこを防ぐには VB-CABLE か2つ目のデバイスがあると便利です（「やまびこ対策」参照） |
+
+**ディスク容量の目安**（すべてこのフォルダの `.local\` に入ります）
+
+| 内容 | 容量 |
+| --- | --- |
+| Python本体・基本ライブラリ | 数百MB |
+| Whisperモデル（既定の `small`） | 約0.5GB（`large-v3` なら約3GB） |
+| GPU用ライブラリ（GPU の有無にかかわらず入ります） | 約1GB |
+| 翻訳を使う場合：PyTorch など＋翻訳モデル | 約2.5GB＋約1.8GB |
+
+**WSL2・Linux は対応外です。** WSL2 からは Windows の音声デバイスを名前で選べず、
+「既定のスピーカー」と「既定の録音デバイス」しか使えません。拾う先と鳴らす先を分けられないため、
+読み上げた声をまた拾うやまびこを避けられません。WSL2・Linux で起動すると、Windows で実行するよう案内して終了します。
+
 ## インストール（Windowsを汚さない方法）
 
 Python本体もライブラリもモデルも、すべてこのフォルダ内に入ります。
@@ -63,9 +86,6 @@ voice_relay\
   voice_relay.py
   .local\        ← Python本体・ライブラリ・Whisperモデル（自動生成）
 ```
-
-> WSL2やLinuxで動かす場合は `pip install soundcard numpy faster-whisper edge-tts miniaudio` でOKです。
-> 翻訳も使うなら `pip install torch "transformers==4.57.1" accelerate numba` も入れてください。
 
 ## やまびこ対策：拾う先と鳴らす先を分ける
 
@@ -90,33 +110,6 @@ python voice_relay.py --output "ヘッドホン"
 ```
 
 デバイス名は `python voice_relay.py --list` で確認できます。名前の一部だけ書けばOKです。
-
-## WSL2で動かす場合
-
-WSL2（WSLg）では、Windowsの音が次のように見えます。
-
-- **RDPSink**：鳴らすとWindowsの既定スピーカーから音が出ます
-- **RDPSource**：Windowsの「既定の録音デバイス」から録音できます
-
-一方、**Windowsで再生中の音そのものは直接拾えません。** そこでVB-CABLEを経由させます。
-
-1. パターンAと同じように、元のアプリの出力先を **CABLE Input** にする
-2. Windowsの「サウンド設定 → 入力」で、既定の録音デバイスを **CABLE Output** にする
-   （他のアプリのマイクもCABLEになるので、使い終わったら元に戻してください）
-3. WSL側で準備して実行：
-   ```
-   sudo apt install -y libpulse0
-   pip install soundcard numpy faster-whisper edge-tts miniaudio
-   python voice_relay.py --capture RDPSource --output RDPSink
-   ```
-
-流れはこうなります。元のアプリ → CABLE → (RDPSource) → WSLで文字起こし・合成 → (RDPSink) → Windowsのスピーカー。拾う経路と鳴らす経路が別なので、やまびこにはなりません。
-
-**GPUを使う場合**：WSL2でもCUDAは使えますが、faster-whisperには追加ライブラリが必要です。
-```
-pip install nvidia-cublas-cu12 nvidia-cudnn-cu12
-export LD_LIBRARY_PATH=$(python -c 'import nvidia.cublas.lib, nvidia.cudnn.lib, os; print(os.path.dirname(nvidia.cublas.lib.__file__) + ":" + os.path.dirname(nvidia.cudnn.lib.__file__))')
-```
 
 ## オプション
 
@@ -249,4 +242,4 @@ Whisper が無音や音楽で出す決まり文句（「字幕byソラーニャ�
 - **GPUについて** → NVIDIA GPUがあれば自動で使い、使えなければCPUに切り替えます（起動時に「⚡ GPUで動かします」と出ればGPUが使われています）。Windowsでは初回にGPU用ライブラリ（約1GB）もフォルダ内にダウンロードされます
 - **音楽部分で変な文が出る** → Whisperの癖です。`HALLUCINATIONS` に除外したい文を足してください
 - **固有名詞がうまく聞き取れない** → `config/prompt.txt` にその語を書いておくと寄せられます（「誤認識を減らす」参照）
-- **読み上げにはネット接続が必要**（edge-tts）。完全オフラインにしたい場合は `synthesize()` を VOICEVOX 呼び出しに差し替えれば対応できます
+- **ネットがないと読み上げない** → 既定の読み上げ（edge-tts）はネット接続が必要です。`--engine windows` を付けるとWindows標準音声でオフラインで読めます（「読み上げエンジンの選択」参照）
