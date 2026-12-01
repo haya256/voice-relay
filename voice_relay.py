@@ -96,6 +96,138 @@ def list_devices():
     print(f"\n既定のスピーカー: {sc.default_speaker().name}")
 
 
+# ---------- 対話式でオプションを聞く (run.bat をオプションなしで起動したとき) ----------
+MODELS = ["tiny", "base", "small", "medium", "large-v3"]
+VOICES = [("ja-JP-NanamiNeural", "Nanami (女性)"), ("ja-JP-KeitaNeural", "Keita (男性)")]
+
+
+INVALID = object()  # 入力が正しくないときの印 (None は「既定デバイス」の意味で使うので別にする)
+
+
+def ask(question, parse):
+    # parse が INVALID 以外を返すまで聞き直す。Enterだけなら parse("") に任せる
+    while True:
+        try:
+            value = parse(input(question).strip())
+        except ValueError:
+            value = INVALID
+        if value is not INVALID:
+            return value
+        print("  入力が正しくありません。もう一度どうぞ。")
+
+
+def ask_choice(title, items, default_index):
+    # items: [(値, 表示名)]。番号で選ぶ。Enterなら default_index
+    print(f"\n■ {title}")
+    for i, (_, label) in enumerate(items, 1):
+        mark = " (既定)" if i - 1 == default_index else ""
+        print(f"  {i}. {label}{mark}")
+
+    def parse(s):
+        if s == "":
+            return items[default_index][0]
+        n = int(s)
+        return items[n - 1][0] if 1 <= n <= len(items) else INVALID
+    return ask(f"番号を入力 [Enter={default_index + 1}]: ", parse)
+
+
+def ask_yes_no(question, default):
+    hint = "Y/n" if default else "y/N"
+
+    def parse(s):
+        if s == "":
+            return default
+        return {"y": True, "yes": True, "n": False, "no": False}.get(s.lower(), INVALID)
+    return ask(f"\n{question} [{hint}]: ", parse)
+
+
+def ask_int(question, default, lo, hi):
+    def parse(s):
+        if s == "":
+            return default
+        n = int(s)
+        return n if lo <= n <= hi else INVALID
+    return ask(f"\n{question} ({lo}〜{hi}) [Enter={default}]: ", parse)
+
+
+def ask_options(args):
+    print("オプションを順に聞きます。Enterだけで既定値になります。")
+
+    # デバイスは名前の一部だと別のデバイスに当たることがあるので、IDで渡す
+    default_out = sc.default_speaker()
+    mics = sc.all_microphones(include_loopback=True)
+    capture_items = [(None, f"既定スピーカーの音 ({default_out.name})")]
+    capture_items += [(m.id, f"[{'スピーカーの音' if m.isloopback else 'マイク'}] {m.name}")
+                      for m in mics]
+    args.capture = ask_choice("拾う側 (--capture)", capture_items, 0)
+
+    speakers = sc.all_speakers()
+    output_items = [(None, f"既定スピーカー ({default_out.name})")]
+    output_items += [(s.id, s.name) for s in speakers]
+    while True:
+        args.output = ask_choice("鳴らす側 (--output)", output_items, 0)
+        mic, out = get_capture(args.capture), get_output(args.output)
+        if not (mic.isloopback and mic.name == out.name):
+            break
+        print("⚠ 拾う側と同じデバイスです。AIボイスを拾ってやまびこになるので、別のものを選んでください。")
+
+    voice_default = next((i for i, (v, _) in enumerate(VOICES) if v == args.voice), 0)
+    args.voice = ask_choice("声 (--voice)", VOICES, voice_default)
+    args.volume = ask_int("読み上げの音量 (--volume)", args.volume, 0, 100)
+
+    model_items = [(m, m) for m in MODELS]
+    model_default = MODELS.index(args.model) if args.model in MODELS else 0
+    print("\n(モデルは大きいほど正確で遅くなります)", end="")
+    args.model = ask_choice("Whisperモデル (--model)", model_items, model_default)
+    args.beam_size = ask_int("beam-size: 大きいほど正確で遅い。速度優先なら1 (--beam-size)",
+                             args.beam_size, 1, 10)
+
+    args.keep_fillers = not ask_yes_no("「えー」「あのー」などのつなぎ語を読み上げから外しますか？",
+                                       not args.keep_fillers)
+    args.no_prompt = not ask_yes_no("config/prompt.txt の語彙ヒントを使いますか？",
+                                    not args.no_prompt)
+
+    start = ask_choice("このあとどうしますか？", [
+        (True, "この設定で起動する"),
+        (False, "この設定のコマンドを表示して終了する (コピペで次から同じ設定で起動できます)"),
+    ], 0)
+    print()
+    return args, start
+
+
+def device_arg(device_id, mic):
+    # コマンドに書くデバイス指定。名前で同じデバイスに当たるなら読みやすい名前を、
+    # 別のデバイスに当たってしまうならIDを使う
+    find = get_capture if mic else get_output
+    device = find(device_id)
+    try:
+        if find(device.name).id == device.id:
+            return device.name
+    except IndexError:
+        pass
+    return device.id
+
+
+def build_command(args, p):
+    # 既定値と違うオプションだけを付けたコマンド
+    parts = [r".\run.bat"]
+    if args.capture is not None:
+        parts += ["--capture", device_arg(args.capture, mic=True)]
+    if args.output is not None:
+        parts += ["--output", device_arg(args.output, mic=False)]
+    for dest in ("voice", "volume", "model", "beam_size"):
+        if getattr(args, dest) != p.get_default(dest):
+            parts += ["--" + dest.replace("_", "-"), str(getattr(args, dest))]
+    for dest in ("keep_fillers", "no_prompt"):
+        if getattr(args, dest):
+            parts.append("--" + dest.replace("_", "-"))
+    if len(parts) == 1:
+        # オプションなしだと対話が始まってしまうので、既定値の音量を明示する
+        parts += ["--volume", str(args.volume)]
+    # 英数字と . _ - \ 以外を含むものは引用符で囲む (デバイスIDの { } は PowerShell で特別な意味になる)
+    return " ".join(x if re.fullmatch(r"[A-Za-z0-9._\\-]+", x) else f'"{x}"' for x in parts)
+
+
 def get_capture(name):
     if name is None:
         # 既定スピーカーで鳴っている音を拾う
@@ -336,7 +468,21 @@ def main():
                    help="config/prompt.txt の語彙ヒントを使わない")
     p.add_argument("--volume", type=int, default=100,
                    help="読み上げの音量 0〜100。100=元の音量のまま")
+    p.add_argument("--ask", action="store_true",
+                   help="オプションを対話式で聞く (run.bat をオプションなしで起動したとき)")
     args = p.parse_args()
+
+    if args.ask:
+        try:
+            args, start = ask_options(args)
+            if not start:
+                print("次のコマンドで、同じ設定のまま起動できます:\n")
+                print("  " + build_command(args, p) + "\n")
+                input("(Enterで閉じます)")
+                return
+        except (KeyboardInterrupt, EOFError):
+            print("\n終了")
+            return
 
     if not 0 <= args.volume <= 100:
         p.error("--volume は 0〜100 で指定してください")

@@ -8,4 +8,9 @@ set "HF_HOME=%~dp0.local\models"
 set "HF_HUB_DISABLE_SYMLINKS_WARNING=1"
 set "HF_HUB_VERBOSITY=error"
 
-"%~dp0uv.exe" run voice_relay.py %*
+rem No options: ask them interactively
+if "%~1"=="" (
+    "%~dp0uv.exe" run voice_relay.py --ask
+) else (
+    "%~dp0uv.exe" run voice_relay.py %*
+)
