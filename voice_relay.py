@@ -73,6 +73,7 @@ MIN_SEGMENT = 0.5     # これより短い区切りは捨てる
 TTS_SR = 24000
 PLAY_CHUNK = 0.05     # 読み上げを何秒ずつ流すか。音量の変更はこの単位で効く
 VOLUME_STEP = 5       # 矢印キー1回で変わる音量
+SPACE_REPEAT = 0.3    # この秒数以内に続けて届いたスペースは同じ1回とみなす
 
 # Whisperが無音や音楽でよく出す決まり文句
 HALLUCINATIONS = {"ご視聴ありがとうございました", "ご視聴ありがとうございました。"}
@@ -281,13 +282,19 @@ def get_output(name):
 
 
 # ---------- 1. 録音して、しゃべりの区切りごとに切り出す ----------
-def capture_loop(mic, seg_q):
+def capture_loop(mic, seg_q, pause):
     buf = []
     speaking = False
     silent = 0.0
     with mic.recorder(samplerate=SR) as rec:
         while True:
             data = rec.record(numframes=int(SR * BLOCK)).mean(axis=1)
+            # 一時停止中も録音は読み続けて捨てる (閉じると再開時に待ちや古い音の流れ込みが出る)
+            if pause.paused:
+                buf = []
+                speaking = False
+                silent = 0.0
+                continue
             loud = np.sqrt(np.mean(data ** 2)) > SILENCE_LEVEL
 
             if loud:
@@ -381,11 +388,14 @@ def strip_fillers(text, pattern):
     return t.strip()
 
 
-def stt_loop(model, seg_q, text_q, filler_re, stt_opts, translator=None):
+def stt_loop(model, seg_q, text_q, filler_re, stt_opts, pause, translator=None):
     while True:
         audio = seg_q.get()
+        turn = pause.turn
         segments, _ = model.transcribe(audio, **stt_opts)
         text = "".join(s.text for s in segments).strip()
+        if pause.stale(turn):  # 文字起こし中に一時停止された分は捨てる
+            continue
         if not text or text in HALLUCINATIONS:
             continue
 
@@ -398,6 +408,8 @@ def stt_loop(model, seg_q, text_q, filler_re, stt_opts, translator=None):
                 spoken = translator.translate(text)
             except Exception as e:
                 print(f"   ⚠ 翻訳失敗: {e}", flush=True)
+                continue
+            if pause.stale(turn):
                 continue
             print(f"   🌐 {spoken or '（訳が空・読み上げスキップ）'}", flush=True)
             if spoken:
@@ -528,18 +540,52 @@ class Volume:
         print(f"🔊 音量 {self.value}", flush=True)
 
 
-def read_arrow_keys(on_up, on_down):
-    # ↑↓キーが押されたら on_up / on_down を呼ぶ。別スレッドで回す
+class Pause:
+    # スペースキーで一時停止/再開。止めている間は聞き取らないので Whisper も動かない (GPUが休む)
+    def __init__(self, seg_q, text_q):
+        self.paused = False
+        self.turn = 0  # 一時停止するたびに増やす。処理中のものが古くなったかの目印
+        self.seg_q, self.text_q = seg_q, text_q
+
+    def stale(self, turn):
+        return self.paused or turn != self.turn
+
+    def toggle(self):
+        if self.paused:
+            self.paused = False
+            print("▶ 再開", flush=True)
+            return
+        self.paused = True
+        self.turn += 1
+        # 押した時点で溜まっていた分は捨てる
+        for q in (self.seg_q, self.text_q):
+            while True:
+                try:
+                    q.get_nowait()
+                except queue.Empty:
+                    break
+        print("⏸ 一時停止中 (スペースで再開)", flush=True)
+
+
+def read_keys(on_up, on_down, on_space):
+    # ↑↓キーで on_up / on_down、スペースで on_space を呼ぶ。別スレッドで回す
     if sys.platform == "win32":
         import _thread
         import msvcrt
         import time
+        last_space = 0.0
         while True:
             if not msvcrt.kbhit():
                 time.sleep(0.05)
                 continue
             ch = msvcrt.getwch()
-            if ch == "\x03":  # Ctrl+C を読んでしまったときは本体に伝える
+            if ch in (" ", "　"):  # 日本語入力がオンだと全角スペースで届く
+                # 日本語入力がオンだと1回押しただけで2つ届くことがあるので、続けて来た分は無視する
+                now = time.monotonic()
+                if now - last_space >= SPACE_REPEAT:
+                    on_space()
+                last_space = now
+            elif ch == "\x03":  # Ctrl+C を読んでしまったときは本体に伝える
                 _thread.interrupt_main()
             elif ch in ("\x00", "\xe0"):  # 矢印キーは2文字で届く
                 code = msvcrt.getwch()
@@ -557,7 +603,11 @@ def read_arrow_keys(on_up, on_down):
         tty.setcbreak(fd)  # Enterなしで1文字ずつ読む。Ctrl+Cはそのまま効く
         try:
             while True:
-                if sys.stdin.read(1) != "\x1b" or sys.stdin.read(1) != "[":
+                ch = sys.stdin.read(1)
+                if ch == " ":
+                    on_space()
+                    continue
+                if ch != "\x1b" or sys.stdin.read(1) != "[":
                     continue
                 code = sys.stdin.read(1)
                 if code == "A":
@@ -674,7 +724,7 @@ class WindowsVoice:
         return pcm.astype(np.float32) / 32768
 
 
-def tts_loop(output_name, engine, voice_name, text_q, volume):
+def tts_loop(output_name, engine, voice_name, text_q, volume, pause):
     com_init()
     speaker = get_output(output_name)
     voice = WindowsVoice(voice_name) if engine == "windows" else EdgeVoice(voice_name)
@@ -685,13 +735,17 @@ def tts_loop(output_name, engine, voice_name, text_q, volume):
         while not text_q.empty():
             backlog.append(text_q.get_nowait())
         text = " ".join([text] + backlog)
+        turn = pause.turn
 
         try:
             audio = voice.synthesize(text, speed_level(len(backlog)))
-            # 少しずつ流して、そのつど今の音量を掛ける (再生中の変更もすぐ効く)
+            # 少しずつ流して、そのつど今の音量を掛ける (再生中の変更もすぐ効く)。
+            # 一時停止されたら合成中・再生中のものも捨てる
             n = int(TTS_SR * PLAY_CHUNK)
             with speaker.player(samplerate=TTS_SR) as player:
                 for i in range(0, len(audio), n):
+                    if pause.stale(turn):
+                        break
                     player.play(audio[i:i + n] * volume.gain())
         except Exception as e:
             print(f"⚠ 読み上げ失敗: {e}", flush=True)
@@ -795,21 +849,23 @@ def main():
         print(f"🌐 翻訳: {args.lang} → ja (PLaMo 3 Translate 0.8B) を読み込み中...")
         translator = Translator(args.lang)
 
+    seg_q, text_q = queue.Queue(), queue.Queue()
     volume = Volume(args.volume)
-    threading.Thread(target=read_arrow_keys,
-                     args=(lambda: volume.change(VOLUME_STEP), lambda: volume.change(-VOLUME_STEP)),
+    pause = Pause(seg_q, text_q)
+    threading.Thread(target=read_keys,
+                     args=(lambda: volume.change(VOLUME_STEP), lambda: volume.change(-VOLUME_STEP),
+                           pause.toggle),
                      daemon=True).start()
 
-    seg_q, text_q = queue.Queue(), queue.Queue()
     # つなぎ語は日本語の語なので、翻訳するときは使わない
     filler_re = None if args.keep_fillers or translator else build_filler_re(FILLERS)
-    threading.Thread(target=stt_loop, args=(model, seg_q, text_q, filler_re, stt_opts, translator),
+    threading.Thread(target=stt_loop, args=(model, seg_q, text_q, filler_re, stt_opts, pause, translator),
                      daemon=True).start()
-    threading.Thread(target=tts_loop, args=(args.output, args.engine, args.voice, text_q, volume), daemon=True).start()
+    threading.Thread(target=tts_loop, args=(args.output, args.engine, args.voice, text_q, volume, pause), daemon=True).start()
 
-    print(f"開始しました。↑↓キーで音量調整 ({VOLUME_STEP}ずつ)、Ctrl+C で終了\n")
+    print(f"開始しました。↑↓キーで音量調整 ({VOLUME_STEP}ずつ)、スペースで一時停止/再開、Ctrl+C で終了\n")
     try:
-        capture_loop(mic, seg_q)
+        capture_loop(mic, seg_q, pause)
     except KeyboardInterrupt:
         print("\n終了")
 
