@@ -15,3 +15,6 @@ uv.exe
 
 # Pythonキャッシュ（自動生成）
 __pycache__/
+
+# macOS（自動生成）
+.DS_Store
