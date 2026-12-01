@@ -5,13 +5,23 @@
 #   "nvidia-cublas-cu12; sys_platform == 'win32'",
 #   "nvidia-cudnn-cu12; sys_platform == 'win32'",
 #   "comtypes; sys_platform == 'win32'",
+#   "torch", "transformers==4.57.1", "accelerate", "numba",
 # ]
+#
+# [[tool.uv.index]]
+# name = "pytorch-cu126"
+# url = "https://download.pytorch.org/whl/cu126"
+# explicit = true
+#
+# [tool.uv.sources]
+# torch = [{ index = "pytorch-cu126", marker = "sys_platform == 'win32'" }]
 # ///
 """
 PCで再生中の音声 → リアルタイム文字起こし → AIボイスで読み上げ
 
   拾う:   soundcard (WASAPIループバック)
   文字化: faster-whisper (ローカル)
+  翻訳:   PLaMo 3 Translate 0.8B (ローカル) … --lang が ja 以外のとき日本語に訳す
   読上げ: edge-tts (Microsoftのニューラル音声・クラウド)
           または Windows標準音声 (SAPI・オフライン) … --engine windows
 
@@ -19,6 +29,7 @@ PCで再生中の音声 → リアルタイム文字起こし → AIボイスで
   python voice_relay.py --list                          # デバイス一覧
   python voice_relay.py --capture "CABLE" --output "スピーカー"
   python voice_relay.py --engine windows --voice Ayumi  # ネットなしで読み上げ
+  python voice_relay.py --lang en                       # 英語を日本語に訳して読む
 """
 import argparse
 import asyncio
@@ -108,6 +119,8 @@ MODELS = ["tiny", "base", "small", "medium", "large-v3"]
 ENGINES = [("edge", "Edge (Microsoftのクラウド音声。自然だがネット接続が必要)"),
            ("windows", "Windows標準音声 (オフラインで動く。少し機械っぽい)")]
 VOICES = [("ja-JP-NanamiNeural", "Nanami (女性)"), ("ja-JP-KeitaNeural", "Keita (男性)")]
+LANGS = [("ja", "日本語 (翻訳なし)"), ("en", "英語 → 日本語に訳して読む"),
+         ("zh", "中国語 → 日本語に訳して読む"), ("ko", "韓国語 → 日本語に訳して読む")]
 
 
 INVALID = object()  # 入力が正しくないときの印 (None は「既定デバイス」の意味で使うので別にする)
@@ -180,6 +193,10 @@ def ask_options(args):
             break
         print("⚠ 拾う側と同じデバイスです。AIボイスを拾ってやまびこになるので、別のものを選んでください。")
 
+    lang_default = next((i for i, (l, _) in enumerate(LANGS) if l == args.lang), 0)
+    print("\n(ほかの言語は --lang で指定できます。例: --lang fr)", end="")
+    args.lang = ask_choice("聞き取る言語 (--lang)", LANGS, lang_default)
+
     if sys.platform == "win32":
         engine_default = next((i for i, (e, _) in enumerate(ENGINES) if e == args.engine), 0)
         args.engine = ask_choice("読み上げエンジン (--engine)", ENGINES, engine_default)
@@ -202,8 +219,9 @@ def ask_options(args):
     args.beam_size = ask_int("beam-size: 大きいほど正確で遅い。速度優先なら1 (--beam-size)",
                              args.beam_size, 1, 10)
 
-    args.keep_fillers = not ask_yes_no("「えー」「あのー」などのつなぎ語を読み上げから外しますか？",
-                                       not args.keep_fillers)
+    if args.lang == "ja":  # 翻訳するときはつなぎ語の処理をしないので聞かない
+        args.keep_fillers = not ask_yes_no("「えー」「あのー」などのつなぎ語を読み上げから外しますか？",
+                                           not args.keep_fillers)
     args.no_prompt = not ask_yes_no("config/prompt.txt の語彙ヒントを使いますか？",
                                     not args.no_prompt)
 
@@ -239,7 +257,7 @@ def build_command(args, p):
         parts += ["--engine", args.engine]
     if args.voice != default_voice(args.engine):
         parts += ["--voice", args.voice]
-    for dest in ("volume", "model", "beam_size"):
+    for dest in ("lang", "volume", "model", "beam_size"):
         if getattr(args, dest) != p.get_default(dest):
             parts += ["--" + dest.replace("_", "-"), str(getattr(args, dest))]
     for dest in ("keep_fillers", "no_prompt"):
@@ -364,7 +382,7 @@ def strip_fillers(text, pattern):
     return t.strip()
 
 
-def stt_loop(model, seg_q, text_q, filler_re, stt_opts):
+def stt_loop(model, seg_q, text_q, filler_re, stt_opts, translator=None):
     while True:
         audio = seg_q.get()
         segments, _ = model.transcribe(audio, **stt_opts)
@@ -372,9 +390,22 @@ def stt_loop(model, seg_q, text_q, filler_re, stt_opts):
         if not text or text in HALLUCINATIONS:
             continue
 
-        # 画面は聞こえたまま出し、読み上げだけフィラーを落とす
         # 頭の印は読み上げの速さの見込み (> ふつう, -> 約1.25倍, --> 約1.5倍)。
         # 速さは読み上げ待ちの数で決まるので、いま待っている数から予想する
+        if translator:
+            # 原文を先に出してから訳す (訳すあいだも何が聞こえたかわかるように)
+            print(f"{'-' * speed_level(text_q.qsize())}> {text}", flush=True)
+            try:
+                spoken = translator.translate(text)
+            except Exception as e:
+                print(f"   ⚠ 翻訳失敗: {e}", flush=True)
+                continue
+            print(f"   🌐 {spoken or '（訳が空・読み上げスキップ）'}", flush=True)
+            if spoken:
+                text_q.put(spoken)
+            continue
+
+        # 画面は聞こえたまま出し、読み上げだけフィラーを落とす
         spoken = strip_fillers(text, filler_re) if filler_re else text
         level = speed_level(text_q.qsize()) if spoken else 0
         print(f"{'-' * level}> {text}", flush=True)
@@ -382,6 +413,56 @@ def stt_loop(model, seg_q, text_q, filler_re, stt_opts):
             print(f"   ✂ {spoken or '（フィラーのみ・読み上げスキップ）'}", flush=True)
         if spoken:
             text_q.put(spoken)
+
+
+# ---------- 2.5 翻訳 (--lang が ja 以外のとき) ----------
+TRANSLATE_MODEL = "pfnet/plamo-3-translate-0.8b"
+TRANSLATE_MAX_TOKENS = 256
+
+
+class Translator:
+    # 聞き取った外国語を日本語に訳す。torch は重いので、翻訳を使うときだけ読み込む
+    def __init__(self, source_lang):
+        import torch
+        from transformers import AutoTokenizer
+
+        self.torch = torch
+        self.source_lang = source_lang
+        self.context = None  # 直前の原文。文の途中で区切られたときの訳を安定させる
+        self.tokenizer = AutoTokenizer.from_pretrained(TRANSLATE_MODEL, trust_remote_code=True)
+        try:
+            if not torch.cuda.is_available():
+                raise RuntimeError("CUDAが見つかりません")
+            self.model = self._load("cuda", torch.bfloat16)
+            self.translate("Hello.")  # 実際に1回動かして確認
+            print("⚡ 翻訳もGPUで動かします")
+        except Exception as e:
+            print(f"翻訳はGPUが使えないのでCPUで動かします ({e})")
+            self.model = self._load("cpu", torch.float32)
+        self.context = None
+
+    def _load(self, device, dtype):
+        from transformers import AutoModelForCausalLM
+        model = AutoModelForCausalLM.from_pretrained(
+            TRANSLATE_MODEL, trust_remote_code=True, dtype=dtype)
+        return model.to(device).eval()
+
+    def translate(self, text):
+        options = dict(source_lang=self.source_lang, target_lang="ja")
+        if self.context:
+            options["context"] = self.context
+        inputs = self.tokenizer.apply_chat_template(
+            [{"role": "user", "content": text}],
+            add_generation_prompt=True, return_dict=True, return_tensors="pt",
+            **options,
+        ).to(self.model.device)
+        with self.torch.inference_mode():
+            output = self.model.generate(**inputs, do_sample=False,
+                                         max_new_tokens=TRANSLATE_MAX_TOKENS)
+        result = self.tokenizer.decode(output[0, inputs["input_ids"].shape[1]:],
+                                       skip_special_tokens=True)
+        self.context = text
+        return result.strip()
 
 
 # ---------- 音量 (実行中に矢印キーで変えられる) ----------
@@ -577,7 +658,8 @@ def main():
     p.add_argument("--voice",
                    help="声。edgeなら例: ja-JP-KeitaNeural (既定 Nanami)、"
                         "windowsなら名前の一部で例: Ayumi (既定 最初の日本語音声。--list で一覧)")
-    p.add_argument("--lang", default="ja")
+    p.add_argument("--lang", default="ja",
+                   help="聞き取る言語 (例: en, zh, ko)。ja 以外にすると日本語に訳して読む")
     p.add_argument("--keep-fillers", action="store_true",
                    help="「えー」「あのー」等のつなぎ語もそのまま読む")
     p.add_argument("--beam-size", type=int, default=5,
@@ -655,14 +737,21 @@ def main():
         initial_prompt=prompt,
     )
 
+    translator = None
+    if args.lang != "ja":
+        print(f"🌐 翻訳: {args.lang} → ja (PLaMo 3 Translate 0.8B) を読み込み中...")
+        translator = Translator(args.lang)
+
     volume = Volume(args.volume)
     threading.Thread(target=read_arrow_keys,
                      args=(lambda: volume.change(VOLUME_STEP), lambda: volume.change(-VOLUME_STEP)),
                      daemon=True).start()
 
     seg_q, text_q = queue.Queue(), queue.Queue()
-    filler_re = None if args.keep_fillers else build_filler_re(FILLERS)
-    threading.Thread(target=stt_loop, args=(model, seg_q, text_q, filler_re, stt_opts), daemon=True).start()
+    # つなぎ語は日本語の語なので、翻訳するときは使わない
+    filler_re = None if args.keep_fillers or translator else build_filler_re(FILLERS)
+    threading.Thread(target=stt_loop, args=(model, seg_q, text_q, filler_re, stt_opts, translator),
+                     daemon=True).start()
     threading.Thread(target=tts_loop, args=(args.output, args.engine, args.voice, text_q, volume), daemon=True).start()
 
     print(f"開始しました。↑↓キーで音量調整 ({VOLUME_STEP}ずつ)、Ctrl+C で終了\n")
