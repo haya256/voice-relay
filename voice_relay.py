@@ -4,6 +4,7 @@
 #   "soundcard", "numpy", "faster-whisper", "edge-tts", "miniaudio",
 #   "nvidia-cublas-cu12; sys_platform == 'win32'",
 #   "nvidia-cudnn-cu12; sys_platform == 'win32'",
+#   "comtypes; sys_platform == 'win32'",
 # ]
 # ///
 """
@@ -11,11 +12,13 @@ PCで再生中の音声 → リアルタイム文字起こし → AIボイスで
 
   拾う:   soundcard (WASAPIループバック)
   文字化: faster-whisper (ローカル)
-  読上げ: edge-tts (Microsoftのニューラル音声)
+  読上げ: edge-tts (Microsoftのニューラル音声・クラウド)
+          または Windows標準音声 (SAPI・オフライン) … --engine windows
 
 使い方:
   python voice_relay.py --list                          # デバイス一覧
   python voice_relay.py --capture "CABLE" --output "スピーカー"
+  python voice_relay.py --engine windows --voice Ayumi  # ネットなしで読み上げ
 """
 import argparse
 import asyncio
@@ -94,10 +97,16 @@ def list_devices():
     for s in sc.all_speakers():
         print(f"  {s.name}")
     print(f"\n既定のスピーカー: {sc.default_speaker().name}")
+    if sys.platform == "win32":
+        print("\n■ Windows標準音声 (--engine windows --voice) の候補")
+        for name, _, lang in windows_voices():
+            print(f"  {name}" + ("" if lang == JAPANESE else "  (日本語以外)"))
 
 
 # ---------- 対話式でオプションを聞く (run.bat をオプションなしで起動したとき) ----------
 MODELS = ["tiny", "base", "small", "medium", "large-v3"]
+ENGINES = [("edge", "Edge (Microsoftのクラウド音声。自然だがネット接続が必要)"),
+           ("windows", "Windows標準音声 (オフラインで動く。少し機械っぽい)")]
 VOICES = [("ja-JP-NanamiNeural", "Nanami (女性)"), ("ja-JP-KeitaNeural", "Keita (男性)")]
 
 
@@ -171,8 +180,19 @@ def ask_options(args):
             break
         print("⚠ 拾う側と同じデバイスです。AIボイスを拾ってやまびこになるので、別のものを選んでください。")
 
-    voice_default = next((i for i, (v, _) in enumerate(VOICES) if v == args.voice), 0)
-    args.voice = ask_choice("声 (--voice)", VOICES, voice_default)
+    if sys.platform == "win32":
+        engine_default = next((i for i, (e, _) in enumerate(ENGINES) if e == args.engine), 0)
+        args.engine = ask_choice("読み上げエンジン (--engine)", ENGINES, engine_default)
+    if args.engine == "windows":
+        voices = [(name, name) for name, _, lang in windows_voices() if lang == JAPANESE]
+        if not voices:
+            print("⚠ 日本語のWindows標準音声が見つかりません。Edgeを使います。")
+            print("  (設定 → 時刻と言語 → 音声 → 音声の管理 で追加できます)")
+            args.engine = "edge"
+    if args.engine == "edge":
+        voices = VOICES
+    voice_default = next((i for i, (v, _) in enumerate(voices) if v == args.voice), 0)
+    args.voice = ask_choice("声 (--voice)", voices, voice_default)
     args.volume = ask_int("読み上げの音量 (--volume)", args.volume, 0, 100)
 
     model_items = [(m, m) for m in MODELS]
@@ -215,7 +235,11 @@ def build_command(args, p):
         parts += ["--capture", device_arg(args.capture, mic=True)]
     if args.output is not None:
         parts += ["--output", device_arg(args.output, mic=False)]
-    for dest in ("voice", "volume", "model", "beam_size"):
+    if args.engine != p.get_default("engine"):
+        parts += ["--engine", args.engine]
+    if args.voice != default_voice(args.engine):
+        parts += ["--voice", args.voice]
+    for dest in ("volume", "model", "beam_size"):
         if getattr(args, dest) != p.get_default(dest):
             parts += ["--" + dest.replace("_", "-"), str(getattr(args, dest))]
     for dest in ("keep_fillers", "no_prompt"):
@@ -411,38 +435,117 @@ def read_arrow_keys(on_up, on_down):
 
 
 # ---------- 3. 読み上げ ----------
-def synthesize(text, voice, rate):
-    async def run():
-        mp3 = b""
-        async for chunk in edge_tts.Communicate(text, voice, rate=rate).stream():
-            if chunk["type"] == "audio":
-                mp3 += chunk["data"]
-        return mp3
+EDGE_VOICE = "ja-JP-NanamiNeural"
+JAPANESE = "411"  # Windowsの言語ID
 
-    mp3 = asyncio.run(run())
-    decoded = miniaudio.decode(
-        mp3,
-        output_format=miniaudio.SampleFormat.FLOAT32,
-        nchannels=1,
-        sample_rate=TTS_SR,
-    )
-    return np.array(decoded.samples, dtype=np.float32)
+# Windows標準音声の置き場所。OneCore (Ayumi等) を先に、昔からの SAPI (Haruka Desktop) を後に探す
+WINDOWS_VOICE_KEYS = [r"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Speech_OneCore\Voices",
+                      r"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Speech\Voices"]
+SAPI_24KHZ_16BIT_MONO = 26  # SAPIの音声形式の番号 SAFT24kHz16BitMono (TTS_SR と合わせる)
+SAPI_IS_NOT_XML = 16        # 文字起こしに < や & が入っていてもタグとして解釈させない
 
 
-def tts_loop(output_name, voice, text_q, volume):
+def sapi():
+    # SAPI は Windows の COM 部品。comtypes は import 時にそのスレッドの COM を初期化するので、
+    # com_init() と同じ方式 (マルチスレッド) になるよう先に指定しておく
+    sys.coinit_flags = 0
+    import comtypes.client
+    return comtypes.client
+
+
+def windows_voices():
+    # [(短い名前, SAPIの音声, 言語ID)]。名前は "Microsoft Ayumi - Japanese (Japan)" → "Ayumi"
+    voices = []
+    for key in WINDOWS_VOICE_KEYS:
+        category = sapi().CreateObject("SAPI.SpObjectTokenCategory")
+        try:
+            category.SetId(key, False)
+        except Exception:
+            continue  # その種類の音声が入っていない
+        tokens = category.EnumerateTokens()
+        for i in range(tokens.Count):
+            token = tokens.Item(i)
+            name = re.sub(r"^Microsoft\s+|\s+-\s.*$", "", token.GetDescription())
+            lang = token.GetAttribute("Language").split(";")[0].lower()
+            voices.append((name, token, lang))
+    return voices
+
+
+def find_windows_voice(name):
+    # 名前の一部で探す (完全一致を優先)。name が None なら最初の日本語の音声
+    voices = windows_voices()
+    if name is None:
+        hits = [v for v in voices if v[2] == JAPANESE]
+    else:
+        hits = ([v for v in voices if v[0].lower() == name.lower()]
+                or [v for v in voices if name.lower() in v[0].lower()])
+    return hits[0] if hits else None
+
+
+def default_voice(engine):
+    if engine == "edge":
+        return EDGE_VOICE
+    found = find_windows_voice(None)
+    return found[0] if found else None
+
+
+class EdgeVoice:
+    def __init__(self, voice):
+        self.voice = voice
+
+    def synthesize(self, text, fast):
+        rate = "+25%" if fast else "+0%"
+
+        async def run():
+            mp3 = b""
+            async for chunk in edge_tts.Communicate(text, self.voice, rate=rate).stream():
+                if chunk["type"] == "audio":
+                    mp3 += chunk["data"]
+            return mp3
+
+        mp3 = asyncio.run(run())
+        decoded = miniaudio.decode(
+            mp3,
+            output_format=miniaudio.SampleFormat.FLOAT32,
+            nchannels=1,
+            sample_rate=TTS_SR,
+        )
+        return np.array(decoded.samples, dtype=np.float32)
+
+
+class WindowsVoice:
+    # COM の部品は作ったスレッドで使うので、読み上げスレッドの中で作ること
+    def __init__(self, name):
+        self.speaker = sapi().CreateObject("SAPI.SpVoice")
+        self.speaker.Voice = find_windows_voice(name)[1]
+
+    def synthesize(self, text, fast):
+        # スピーカーではなくメモリに読み上げさせ、その音声を受け取る
+        stream = sapi().CreateObject("SAPI.SpMemoryStream")
+        fmt = sapi().CreateObject("SAPI.SpAudioFormat")
+        fmt.Type = SAPI_24KHZ_16BIT_MONO
+        stream.Format = fmt
+        self.speaker.AudioOutputStream = stream
+        self.speaker.Rate = 2 if fast else 0  # -10〜10。2 で約1.25倍速
+        self.speaker.Speak(text, SAPI_IS_NOT_XML)
+        pcm = np.frombuffer(bytes(stream.GetData()), dtype=np.int16)
+        return pcm.astype(np.float32) / 32768
+
+
+def tts_loop(output_name, engine, voice_name, text_q, volume):
     com_init()
     speaker = get_output(output_name)
+    voice = WindowsVoice(voice_name) if engine == "windows" else EdgeVoice(voice_name)
     while True:
         text = text_q.get()
         # 読み上げが追いつかず溜まっていたら、まとめて少し早口で読む
         backlog = []
         while not text_q.empty():
             backlog.append(text_q.get_nowait())
-        rate = "+25%" if backlog else "+0%"
         text = " ".join([text] + backlog)
 
         try:
-            audio = synthesize(text, voice, rate)
+            audio = voice.synthesize(text, fast=bool(backlog))
             # 少しずつ流して、そのつど今の音量を掛ける (再生中の変更もすぐ効く)
             n = int(TTS_SR * PLAY_CHUNK)
             with speaker.player(samplerate=TTS_SR) as player:
@@ -458,7 +561,11 @@ def main():
     p.add_argument("--capture", help="拾うデバイス名(一部でOK)。省略=既定スピーカーの音")
     p.add_argument("--output", help="AIボイスを鳴らすデバイス名(一部でOK)。省略=既定スピーカー")
     p.add_argument("--model", default="small", help="Whisperモデル: tiny/base/small/medium/large-v3")
-    p.add_argument("--voice", default="ja-JP-NanamiNeural", help="例: ja-JP-KeitaNeural")
+    p.add_argument("--engine", choices=["edge", "windows"], default="edge",
+                   help="読み上げエンジン: edge=クラウド(要ネット) / windows=Windows標準音声(オフライン)")
+    p.add_argument("--voice",
+                   help="声。edgeなら例: ja-JP-KeitaNeural (既定 Nanami)、"
+                        "windowsなら名前の一部で例: Ayumi (既定 最初の日本語音声。--list で一覧)")
     p.add_argument("--lang", default="ja")
     p.add_argument("--keep-fillers", action="store_true",
                    help="「えー」「あのー」等のつなぎ語もそのまま読む")
@@ -484,6 +591,18 @@ def main():
             print("\n終了")
             return
 
+    if args.engine == "windows" and sys.platform != "win32":
+        p.error("--engine windows は Windows でだけ使えます")
+    if args.voice is None:
+        args.voice = default_voice(args.engine)
+        if args.voice is None:
+            p.error("日本語のWindows標準音声が見つかりません (--list で一覧)")
+    elif args.engine == "windows":
+        found = find_windows_voice(args.voice)
+        if found is None:
+            p.error(f"Windows標準音声「{args.voice}」が見つかりません (--list で一覧)")
+        args.voice = found[0]
+
     if not 0 <= args.volume <= 100:
         p.error("--volume は 0〜100 で指定してください")
 
@@ -501,6 +620,8 @@ def main():
     out = get_output(args.output)
     print(f"🎧 拾う:   {mic.name}")
     print(f"🔊 鳴らす: {out.name} (音量 {args.volume})")
+    engine_label = "Windows標準音声" if args.engine == "windows" else "Edge"
+    print(f"🗣 声:     {args.voice} ({engine_label})")
     if mic.isloopback and mic.name == out.name:
         print("⚠ 拾う側と鳴らす側が同じです。AIボイスを拾ってやまびこになります。")
         print("  --output で別のデバイスを指定してください (--list で一覧)。")
@@ -531,7 +652,7 @@ def main():
     seg_q, text_q = queue.Queue(), queue.Queue()
     filler_re = None if args.keep_fillers else build_filler_re(FILLERS)
     threading.Thread(target=stt_loop, args=(model, seg_q, text_q, filler_re, stt_opts), daemon=True).start()
-    threading.Thread(target=tts_loop, args=(args.output, args.voice, text_q, volume), daemon=True).start()
+    threading.Thread(target=tts_loop, args=(args.output, args.engine, args.voice, text_q, volume), daemon=True).start()
 
     print(f"開始しました。↑↓キーで音量調整 ({VOLUME_STEP}ずつ)、Ctrl+C で終了\n")
     try:

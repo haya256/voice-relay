@@ -2,6 +2,20 @@
 
 PCで再生中の音声 → 文字起こし（faster-whisper）→ AIボイス（edge-tts）で再生
 
+## 読み上げエンジンの選択（ネットなしでも動かす）
+
+既定の読み上げは edge-tts（Microsoft のクラウド音声）で、インターネット接続が必要です。
+`--engine windows` を付けると、Windows に最初から入っている音声（SAPI）を使い、**すべてオフライン**で動きます。音質は少し機械っぽくなります。
+
+```
+run.bat --engine windows                 # 最初に見つかった日本語の音声
+run.bat --engine windows --voice Ichiro  # 声を名前の一部で指定
+```
+
+使える声は `run.bat --list` の「Windows標準音声」の欄に出ます（Windows 11 なら普通は Ayumi・Haruka・Ichiro・Sayaka）。
+日本語の声が無いときは「設定 → 時刻と言語 → 音声 → 音声の管理」で日本語を追加してください。
+オプションなしで `run.bat` を起動した場合は、対話式の質問でエンジンを選べます。
+
 ## インストール（Windowsを汚さない方法）
 
 Python本体もライブラリもモデルも、すべてこのフォルダ内に入ります。
